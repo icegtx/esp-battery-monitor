@@ -1,0 +1,634 @@
+# ESP32-C3: JBD BMS (Bluetooth) + EyeBond Collector + 2 NTC + реле
+# Тревоги по батарее в Telegram (работают без Home Assistant)
+#
+# КАК НАСТРОИТЬ: заполните раздел substitutions ниже, больше ничего менять не нужно.
+#
+# 1. Wi-Fi: имя и пароль сети 2.4 ГГц.
+# 2. ap_password: пароль запасной точки доступа, от 8 символов.
+# 3. api_key: ключ для Home Assistant (32 байта в base64).
+#    Получить:  openssl rand -base64 32
+#    или скопировать из нового устройства, созданного в ESPHome.
+# 4. bms_mac: MAC-адрес вашей BMS (виден в приложении nRF Connect
+#    или в логах ESP). Телефонное приложение BMS перед запуском закройте.
+# 5. tg_token: в Telegram написать @BotFather, команда /newbot.
+# 6. tg_chat_id: написать своему боту любое сообщение, затем открыть
+#    https://api.telegram.org/bot<ТОКЕН>/getUpdates
+#    и взять число из "chat":{"id":...}
+#
+# ВАЖНО:
+# - Код рассчитан на 14 ячеек последовательно (14S).
+# - Пороги по умолчанию для NMC. Для LiFePO4 они НЕ подходят.
+# - Пины: UART инвертора TX=GPIO3, RX=GPIO4; NTC улица=GPIO0,
+#   помещение=GPIO1; реле=GPIO5; светодиод=GPIO8.
+# - Под свои NTC поправьте resistor и b_constant.
+# - Температура батареи берётся с датчика BMS Temp 2.
+# - После прошивки нажмите кнопку "Telegram тест" (в Home Assistant).
+
+substitutions:
+  # ---------- обязательно заполнить ----------
+  wifi_ssid: "ИМЯ_WIFI"
+  wifi_password: "ПАРОЛЬ_WIFI"
+  ap_password: "ПАРОЛЬ_ТОЧКИ_ДОСТУПА"
+  api_key: "КЛЮЧ_API"
+  bms_mac: "AA:BB:CC:DD:EE:FF"
+  tg_token: "ТОКЕН_БОТА"
+  tg_chat_id: "CHAT_ID"
+
+  # ---------- по желанию ----------
+  device_name: "esp-battery"
+  friendly_name: "ESP Battery"
+  relay_name: "Освещение"
+  timezone: "Europe/Kyiv"
+
+  # пороги, В (писать с точкой)
+  v_high: "4.18"
+  v_high_reset: "4.15"
+  v_low: "3.20"
+  v_low_reset: "3.25"
+  delta_warn: "0.060"        # в покое (ток меньше 10 А)
+  delta_warn_reset: "0.045"
+  delta_alarm: "0.100"
+  delta_alarm_reset: "0.085"
+  sd_voltage: "3.90"         # замер саморазряда на этом напряжении
+  sd_arm: "3.88"             # чуть ниже sd_voltage
+  # температура, °C
+  t_low: "3.0"
+  t_low_reset: "5.0"
+  t_high: "38.0"
+  t_high_reset: "36.0"
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - lambda: id(outbox).push_back("ℹ️ ESP запущена, контроль батареи включён");
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: arduino
+
+logger:
+  baud_rate: 0
+  level: INFO
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: "${api_key}"
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: "${wifi_ssid}"
+  password: "${wifi_password}"
+  ap:
+    ssid: "${device_name} AP"
+    password: "${ap_password}"
+
+captive_portal:
+
+# ==========================================
+# EXTERNAL COMPONENTS
+# ==========================================
+
+external_components:
+  - source: github://groove-max/esp-eybond-collector@main
+    components: [eybond_collector]
+    refresh: 0s
+
+  - source: github://syssi/esphome-jbd-bms@main
+    components: [jbd_bms_ble]
+
+# ==========================================
+# BLUETOOTH - JBD BMS
+# ==========================================
+
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 1000ms
+    window: 50ms
+    active: true
+
+ble_client:
+  - mac_address: "${bms_mac}"
+    id: my_jbd_bms_client
+
+jbd_bms_ble:
+  - id: my_jbd_bms
+    ble_client_id: my_jbd_bms_client
+
+# ==========================================
+# UART - ANERN / EYEBOND COLLECTOR
+# ==========================================
+
+uart:
+  id: uart_inverter
+  tx_pin: GPIO3
+  rx_pin: GPIO4
+  baud_rate: 2400
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 1024
+
+eybond_collector:
+  id: bridge
+  uart_id: uart_inverter
+  web_configuration: true
+  status_led_pin:
+    number: GPIO8
+    inverted: true
+
+# Скорость UART можно менять из EyeBond Local.
+# Этот select дополнительно доступен в ESPHome.
+
+select:
+  - platform: eybond_collector
+    eybond_collector_id: bridge
+    name: "Inverter UART baud rate"
+    restore_value: true
+
+# ==========================================
+# SENSORS
+# ==========================================
+
+sensor:
+
+
+  - platform: debug
+    free:
+      name: "ESP Free Heap"
+      id: heap_free
+    block:
+      name: "ESP Largest Free Block"
+      id: heap_block
+    loop_time:
+      name: "ESP Loop Time"   
+
+  # ------------------------------------------
+  # OUTDOOR NTC
+  # ------------------------------------------
+  - platform: adc
+    pin: GPIO0
+    id: outdoor_ntc_voltage
+    attenuation: 12db        # фиксированный диапазон вместо auto
+    update_interval: 10s
+    samples: 16              # усреднение внутри одного измерения
+    internal: true
+
+  - platform: resistance
+    sensor: outdoor_ntc_voltage
+    id: outdoor_ntc_resistance
+    configuration: DOWNSTREAM
+    resistor: 9.9kOhm
+    reference_voltage: 3.3V
+    internal: true
+
+  - platform: ntc
+    sensor: outdoor_ntc_resistance
+    name: "Температура улицы"
+    calibration:
+      b_constant: 3435
+      reference_temperature: 25°C
+      reference_resistance: 10kOhm
+    accuracy_decimals: 1
+    filters:
+      - median:                # убирает одиночные скачки
+          window_size: 7
+          send_every: 1
+          send_first_at: 1
+      - sliding_window_moving_average:
+          window_size: 6
+          send_every: 6        # 6 × 10 с = отправка раз в минуту
+          send_first_at: 1
+
+  # ------------------------------------------
+  # ROOM NTC
+  # ------------------------------------------
+
+  - platform: adc
+    pin: GPIO1
+    id: ntc_adc
+    attenuation: 12db
+    update_interval: 10s
+    samples: 10
+    internal: true
+
+  - platform: resistance
+    id: ntc_resistance
+    sensor: ntc_adc
+    configuration: DOWNSTREAM
+    resistor: 9.95kOhm
+    reference_voltage: 3.3V
+    internal: true
+
+  - platform: ntc
+    name: "Температура помещения"
+    id: room_temperature
+    sensor: ntc_resistance
+    calibration:
+      b_constant: 3450
+      reference_temperature: 25°C
+      reference_resistance: 10kOhm
+    accuracy_decimals: 1
+    filters:
+      - sliding_window_moving_average:
+          window_size: 6
+          send_every: 1
+
+  # ==========================================
+  # JBD BMS
+  # ==========================================
+
+  - platform: jbd_bms_ble
+    jbd_bms_ble_id: my_jbd_bms
+
+    total_voltage:
+      name: "BMS Total Voltage"
+
+    current:
+      name: "BMS Current"
+      id: bms_current
+
+    power:
+      name: "BMS Power"
+
+    state_of_charge:
+      name: "BMS State of Charge"
+
+    nominal_capacity:
+      name: "BMS Nominal Capacity"
+
+    charging_cycles:
+      name: "BMS Cycles"
+
+    delta_cell_voltage:
+      name: "BMS Cell Voltage Delta"
+      on_value:
+        - lambda: |-
+            if (!isnan(x)) id(bms_last_ms) = millis();
+
+    min_voltage_cell:
+      name: "BMS Min Voltage Cell"
+
+    max_voltage_cell:
+      name: "BMS Max Voltage Cell"
+
+    temperature_1:
+      name: "BMS Temp 1"
+
+    temperature_2:
+      name: "BMS Temp 2"
+      id: bms_temp2
+
+    temperature_3:
+      name: "BMS Temp 3"
+
+    cell_voltage_1:
+      name: "Cell 1 Voltage"
+      id: cell1
+    cell_voltage_2:
+      name: "Cell 2 Voltage"
+      id: cell2
+    cell_voltage_3:
+      name: "Cell 3 Voltage"
+      id: cell3
+    cell_voltage_4:
+      name: "Cell 4 Voltage"
+      id: cell4
+    cell_voltage_5:
+      name: "Cell 5 Voltage"
+      id: cell5
+    cell_voltage_6:
+      name: "Cell 6 Voltage"
+      id: cell6
+    cell_voltage_7:
+      name: "Cell 7 Voltage"
+      id: cell7
+    cell_voltage_8:
+      name: "Cell 8 Voltage"
+      id: cell8
+    cell_voltage_9:
+      name: "Cell 9 Voltage"
+      id: cell9
+    cell_voltage_10:
+      name: "Cell 10 Voltage"
+      id: cell10
+    cell_voltage_11:
+      name: "Cell 11 Voltage"
+      id: cell11
+    cell_voltage_12:
+      name: "Cell 12 Voltage"
+      id: cell12
+    cell_voltage_13:
+      name: "Cell 13 Voltage"
+      id: cell13
+    cell_voltage_14:
+      name: "Cell 14 Voltage"
+      id: cell14
+
+  # ==========================================
+  # WIFI AND UPTIME
+  # ==========================================
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    accuracy_decimals: 0
+
+  - platform: uptime
+    name: "ESP Uptime"
+    update_interval: 60s
+
+# ==========================================
+# RELAY
+# ==========================================
+
+switch:
+  - platform: gpio
+    name: "${relay_name}"
+    id: relay_light
+    pin:
+      number: GPIO5
+      inverted: false
+    restore_mode: ALWAYS_OFF
+    icon: "mdi:lightbulb"
+
+debug:
+  update_interval: 60s
+
+# ==========================================
+# КОНТРОЛЬ БАТАРЕИ + TELEGRAM
+# ==========================================
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: ${timezone}
+    on_time:
+      # недельная сводка: воскресенье, 21:00
+      - seconds: 0
+        minutes: 0
+        hours: 21
+        days_of_week: SUN
+        then:
+          - script.execute: weekly_report
+
+http_request:
+  timeout: 8s
+  verify_ssl: true
+
+button:
+  - platform: template
+    name: "Telegram тест"
+    on_press:
+      - lambda: id(outbox).push_back("✅ Тестовое сообщение");
+  - platform: template
+    name: "Telegram сводка сейчас"
+    on_press:
+      - script.execute: weekly_report
+
+globals:
+  - id: outbox
+    type: std::vector<std::string>
+  - id: tg_busy
+    type: bool
+    initial_value: "false"
+  - id: tg_fail_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: bms_last_ms
+    type: uint32_t
+    initial_value: "0"
+  # саморазряд, хранится во флеше
+  - id: sd_fast
+    type: float[14]
+    restore_value: true
+  - id: sd_slow
+    type: float[14]
+    restore_value: true
+  - id: sd_count
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: sd_last_ts
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  # статистика за неделю
+  - id: wk_delta
+    type: float
+    initial_value: "0"
+  - id: wk_vmin
+    type: float
+    initial_value: "99"
+  - id: wk_vmax
+    type: float
+    initial_value: "0"
+  - id: wk_nmin
+    type: int
+    initial_value: "0"
+  - id: wk_nmax
+    type: int
+    initial_value: "0"
+  - id: wk_tmin
+    type: float
+    initial_value: "999"
+  - id: wk_tmax
+    type: float
+    initial_value: "-999"
+  - id: wk_alarms
+    type: int
+    initial_value: "0"
+
+script:
+  - id: weekly_report
+    then:
+      - lambda: |-
+          char b[512];
+          int n = snprintf(b, sizeof(b), "📊 Сводка по батарее");
+          if (id(wk_nmin) > 0)
+            n += snprintf(b + n, sizeof(b) - n,
+              "\nМакс. дельта: %.0f мВ\nМин. ячейка: %.3f В (№%d)\nМакс. ячейка: %.3f В (№%d)",
+              id(wk_delta) * 1000, id(wk_vmin), id(wk_nmin), id(wk_vmax), id(wk_nmax));
+          else
+            n += snprintf(b + n, sizeof(b) - n, "\nДанных от BMS нет");
+          if (id(wk_tmin) < 900)
+            n += snprintf(b + n, sizeof(b) - n, "\nТемпература: %.1f ... %.1f °C", id(wk_tmin), id(wk_tmax));
+          if (id(sd_count) >= 15) {
+            int w = 0;
+            for (int i = 1; i < 14; i++)
+              if (id(sd_fast)[i] - id(sd_slow)[i] < id(sd_fast)[w] - id(sd_slow)[w]) w = i;
+            n += snprintf(b + n, sizeof(b) - n, "\nСаморазряд: хуже всех №%d (%+.0f мВ)",
+              w + 1, id(sd_fast)[w] - id(sd_slow)[w]);
+          } else {
+            n += snprintf(b + n, sizeof(b) - n, "\nСаморазряд: накоплено %d из 15 замеров", id(sd_count));
+          }
+          snprintf(b + n, sizeof(b) - n, "\nТревог: %d\nСвободный блок: %.0f Б",
+            id(wk_alarms), id(heap_block).state);
+          id(outbox).push_back(b);
+          id(wk_delta) = 0; id(wk_vmin) = 99; id(wk_vmax) = 0; id(wk_nmin) = 0; id(wk_nmax) = 0;
+          id(wk_tmin) = 999; id(wk_tmax) = -999; id(wk_alarms) = 0;
+
+interval:
+  # ---------- проверки ----------
+  - interval: 10s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const float cur = id(bms_current).state;
+          const float t = id(bms_temp2).state;
+          const float c[14] = {id(cell1).state, id(cell2).state, id(cell3).state, id(cell4).state, id(cell5).state, id(cell6).state, id(cell7).state, id(cell8).state, id(cell9).state, id(cell10).state, id(cell11).state, id(cell12).state, id(cell13).state, id(cell14).state};
+
+          const bool lost = now - id(bms_last_ms) > 300000UL;
+          bool ok = !lost && id(bms_last_ms) != 0;
+          float vmin = 99, vmax = 0, sum = 0;
+          int imin = 0, imax = 0;
+          for (int i = 0; i < 14; i++) {
+            if (isnan(c[i]) || c[i] <= 0) { ok = false; break; }
+            sum += c[i];
+            if (c[i] < vmin) { vmin = c[i]; imin = i; }
+            if (c[i] > vmax) { vmax = c[i]; imax = i; }
+          }
+          const float d = vmax - vmin;
+          const float avg = sum / 14;
+
+          if (ok) {
+            if (d > id(wk_delta)) id(wk_delta) = d;
+            if (vmin < id(wk_vmin)) { id(wk_vmin) = vmin; id(wk_nmin) = imin + 1; }
+            if (vmax > id(wk_vmax)) { id(wk_vmax) = vmax; id(wk_nmax) = imax + 1; }
+            if (!isnan(t)) {
+              id(wk_tmin) = std::min(id(wk_tmin), t);
+              id(wk_tmax) = std::max(id(wk_tmax), t);
+            }
+          }
+
+          char info[200] = "";
+          if (ok)
+            snprintf(info, sizeof(info),
+              "\nДельта %.0f мВ\nМин №%d %.3f В, макс №%d %.3f В\nТок %.1f А, темп. %.1f °C",
+              d * 1000, imin + 1, vmin, imax + 1, vmax, cur, t);
+
+          struct Alarm { const char *name; uint32_t delay; bool active; uint32_t since; uint32_t sent; };
+          static Alarm a[8] = {
+            {"Дельта в покое выше ${delta_warn} В", 300000},
+            {"АВАРИЯ: дельта выше ${delta_alarm} В", 60000},
+            {"АВАРИЯ: ячейка выше ${v_high} В", 30000},
+            {"АВАРИЯ: ячейка ниже ${v_low} В", 30000},
+            {"Температура ниже ${t_low} °C", 60000},
+            {"Температура выше ${t_high} °C", 60000},
+            {"Нет данных от BMS 5 минут", 0},
+            {"Нет данных с датчика температуры 2", 300000},
+          };
+
+          // 1 = проблема, 0 = норма, -1 = сейчас оценить нельзя
+          auto check = [&](int k, int state) {
+            Alarm &x = a[k];
+            if (state < 0) { x.since = 0; }
+            else if (state == 1 && !x.active) {
+              if (x.since == 0) x.since = now ? now : 1;
+              if (now - x.since >= x.delay) {
+                x.active = true; x.sent = now; id(wk_alarms)++;
+                id(outbox).push_back(std::string("⚠️ ") + x.name + info);
+              }
+            }
+            else if (state == 0) {
+              x.since = 0;
+              if (x.active) {
+                x.active = false;
+                id(outbox).push_back(std::string("✅ Норма: ") + x.name + info);
+              }
+            }
+            if (x.active && now - x.sent >= 6UL * 3600000UL) {   // напоминание
+              x.sent = now;
+              id(outbox).push_back(std::string("🔁 Всё ещё: ") + x.name + info);
+            }
+          };
+          // порог срабатывания / порог сброса
+          auto above = [&](int k, float v, float on, float off) { return (int) (v > (a[k].active ? off : on)); };
+          auto below = [&](int k, float v, float on, float off) { return (int) (v < (a[k].active ? off : on)); };
+
+          const bool rest = !isnan(cur) && fabsf(cur) < 10.0f;
+          check(0, ok && rest ? above(0, d, ${delta_warn}f, ${delta_warn_reset}f) : -1);
+          check(1, ok ? above(1, d, ${delta_alarm}f, ${delta_alarm_reset}f) : -1);
+          check(2, ok ? above(2, vmax, ${v_high}f, ${v_high_reset}f) : -1);
+          check(3, ok ? below(3, vmin, ${v_low}f, ${v_low_reset}f) : -1);
+          const bool tok = !lost && !isnan(t);
+          check(4, tok ? below(4, t, ${t_low}f, ${t_low_reset}f) : -1);
+          check(5, tok ? above(5, t, ${t_high}f, ${t_high_reset}f) : -1);
+          check(6, lost ? 1 : (ok ? 0 : -1));
+          check(7, lost ? -1 : (isnan(t) ? 1 : 0));
+
+          // ---------- саморазряд ----------
+          static bool armed = false;
+          static uint32_t cur_since = 0;
+          if (ok && cur >= 5.0f && cur <= 30.0f) {     // плюс = заряд
+            if (cur_since == 0) cur_since = now ? now : 1;
+          } else {
+            cur_since = 0;
+          }
+          if (ok && avg < ${sd_arm}f) armed = true;
+          if (ok && armed && avg >= ${sd_voltage}f) {
+            armed = false;
+            auto tm = id(sntp_time).now();
+            if (cur_since != 0 && now - cur_since >= 120000UL && tm.is_valid() &&
+                (uint32_t) tm.timestamp - id(sd_last_ts) > 43200UL) {
+              id(sd_last_ts) = tm.timestamp;
+              const int n = ++id(sd_count);
+              const float kf = 1.0f / std::min(n, 7);
+              const float ks = 1.0f / std::min(n, 30);
+              for (int i = 0; i < 14; i++) {
+                const float dev = (c[i] - avg) * 1000.0f;   // мВ
+                id(sd_fast)[i] += (dev - id(sd_fast)[i]) * kf;
+                id(sd_slow)[i] += (dev - id(sd_slow)[i]) * ks;
+                const float drift = id(sd_fast)[i] - id(sd_slow)[i];
+                if (n >= 15 && drift < -15.0f) {
+                  char m[160];
+                  snprintf(m, sizeof(m), "⚠️ Саморазряд: ячейка №%d отстаёт сильнее обычного (%+.0f мВ)", i + 1, drift);
+                  id(outbox).push_back(m);
+                  id(wk_alarms)++;
+                }
+              }
+              ESP_LOGI("battery", "self-discharge sample %d", n);
+            }
+          }
+
+  # ---------- отправка очереди ----------
+  - interval: 5s
+    then:
+      - lambda: |-
+          while (id(outbox).size() > 12) id(outbox).erase(id(outbox).begin() + 1);
+      - if:
+          condition:
+            - wifi.connected:
+            - lambda: |-
+                return !id(tg_busy) && !id(outbox).empty() &&
+                       (id(tg_fail_ms) == 0 || millis() - id(tg_fail_ms) > 300000UL);
+          then:
+            - lambda: id(tg_busy) = true;
+            - http_request.post:
+                url: "https://api.telegram.org/bot${tg_token}/sendMessage"
+                request_headers:
+                  Content-Type: application/json
+                json:
+                  chat_id: "${tg_chat_id}"
+                  text: !lambda 'return id(outbox).front();'
+                on_response:
+                  - lambda: |-
+                      id(tg_busy) = false;
+                      if (response->status_code == 200) {
+                        id(outbox).erase(id(outbox).begin());
+                        id(tg_fail_ms) = 0;
+                      } else {
+                        ESP_LOGW("tg", "HTTP %d", response->status_code);
+                        id(tg_fail_ms) = millis() | 1;
+                      }
+                on_error:
+                  - lambda: |-
+                      id(tg_busy) = false;
+                      id(tg_fail_ms) = millis() | 1;
